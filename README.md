@@ -1,4 +1,4 @@
-### Why did I do this?
+## Why did I do this?
 
 As you may know, the Nancy Grace Roman telescope launched this August. For someone interested in microlensing, this is cause for huge celebration. Why?
 
@@ -6,7 +6,7 @@ Roman essentially captures the whole sky at once, with a field of view 100x bigg
 
 Fast lensing events happen at the scale of days, sometimes hours. With it's 12-minute imaging gap, Roman is better suited to finding these events than any other telescope in history. High cadence is planned to begin on February 12, 2027. I want my model to be ready and trained on Roman data by then.
 
-### Training data flow
+## Training data flow
 
 - Load light curves.
 - Pick one light curve.
@@ -16,13 +16,13 @@ Fast lensing events happen at the scale of days, sometimes hours. With it's 12-m
 - Use this to recover mass and radius.
 - Rinse and repeat.
 
-### Visual models vs Light curve models
+## Visual models vs Light curve models
 
 Don't get me wrong, visual models are extremely useful. They've been used to classify lensing events of massive black holes much faster than humans can. A recent paper published in 2026 achieved a 10 million times speedup over human classifiers [insert source]. In short, neural networks are the future of astronomical sensor technology.
 
 However, when you're observing objects one-hundredth times the size of a sensor pixel, visual models become limited, and you have to get creative. 
 
-### Terminology
+## Terminology
 
 We most commonly measure direction in the sky using degrees. 
 1 degree = 60 arcminutes, 1 arcminute = 60 arcseconds, 1 arcsecond = 1000 milliarcseconds.
@@ -30,7 +30,7 @@ We measure distances in astronomical units, which is the distance from the sun t
 
 What is Einstein radius? Imagine you and a planet sit an equal distance away from a black hole, lined up perfectly. Look forward, and the planet's image is warped into a ring that sits around the black hole. The angular radius of this ring is the Einstein radius.
 
-### The resolution problem
+## The resolution problem
 
 The finest resolution that JWST's Near-Infrared camera (NIRCam) can achieve is 31 mas (milliarcseconds). Given a dark body of 5 earth masses, we get these measurements:
 [credit: Claude]
@@ -47,7 +47,7 @@ Effectively, small objects that exhibit lensing are invisible to JWST. From a di
 
 The blur from telescope optics often covers at least 2 pixels, and ideal lensing candidates must be larger than this size. At less than 1/5 pixel across, a lens sitting 500 AU away will not be detected. So what do we do now? To solve these issues, we use something called the Light Curve model. What is a light curve?
 
-### Light curves
+## Light curves
 
 A light curve is the brightness of a patch of sky, measured over time through one filter. Rather than a large 2D image, each curve's information is stored in an SQL table using: 
 - sky coordinates
@@ -62,7 +62,7 @@ A downside to light curve data is how drastically the formats can vary between s
 
 Some use magnitude for brightness, others use flux, and others use difference flux. They usually have different time scales and offsets, which must be accounted for. They all use different methods to correct their data and reduce error. Therefore, errors must be normalized between surveys before the data can be used together.
 
-### Data from multiple telescopes
+## Data from multiple telescopes
 
 Each telescope is built for its own, unique purpose. Apart from rare exceptions, no two telescopes will share the same combination of sensors, filters, spectra, and processing. The rate at which they capture data also varies dramatically; Roman captures wide-filter images every 12.1 minutes, while other telescopes like Rubin's LSST take nearly three days.
 
@@ -74,14 +74,14 @@ How can we guarantee the model's accuracy across different sensors, if data and 
 
 The consensus among researchers today say it's not worth the effort, and that full retrains are necessary. A group in 2026 fell into the same multi-telescope trap: [single-survey models generally need a full retrain before they work on another telescope's data]
 
-### Hypothetical training on multiple telescopes
+## Hypothetical training on multiple telescopes
 
 The smartest way is to create your own baseline format, and normalize data from multiple telescopes into one training set. By doing this, the model learns to detect lensing events under:
 - Different noise profile from each telescope
 - Different time intervals
 - Different effective resolution
 
-### Simulated vs real data
+## Simulated vs real data
 
 The RMDC26 dataset is very nice. Every light curve contains an event, which are classified into three categories: single lenses, star-plus-planet lenses, and possibly-binary sources [insert source].
 
@@ -90,11 +90,11 @@ The downside of RMDC26 is that the dataset is simulated. With no events happenin
 [i decided the better approach was] The solution is to use real astronomical data and inject our own microlensing events, which is easier said than done. 
 
 
-### What dataset should we use?
+## What dataset should we use?
 
 [more explanation needed]
 
-### But isn't real data noisy?
+## But isn't real data noisy?
 
 I thought this would be quite a big problem. Real astronomical data contains microlensing events that no human has ever classified. It would slip through our training data, and become a false positive for the model, since we tell it "nothing is there".
 
@@ -102,7 +102,7 @@ Then, I learned how easily neural networks shrug off noise. The chance of lensin
 
 So we're back in business, and can train with real sensor data. Now we need to worry about event injection, which is actually training our models.
 
-### Injecting fake events
+## Injecting fake events
 
 Since microlensing events are exceedingly rare (1/100,000), finding enough to train on is simply not feasible. Most examples we have are from human classifiers split across many surveys [insert source] which, given each survey's data normalization gap, won't work for our model.
 
@@ -128,38 +128,39 @@ def inject(t, F_obs, sigma_obs, params, blend_frac, rng):
 
 | Array        | Name                                                                |
 | ------------ | ------------------------------------------------------------------- |
-| `t`          | Observation times                                                   |
-| `F_obs`      | Brightness (flux) of a patch of sky                                 |
-| `sigma_obs`  | Uncertainty (error bar) of each F_obs value                         |
-| `params`     | Settings for the fake event. [longer explanation]                   |
-| `blend_frac` | Light emitted by star vs. light emitted by surrounding patch of sky |
-| `rng`        | Used to create random noise                                         |
-| `A`          | Magnification at each time                                          |
+| t          | Observation times                                                   |
+| F_ob      | Brightness (flux) of a patch of sky                                 |
+| sigma_obs  | Uncertainty (error bar) of each F_obs value                         |
+| params     | Settings for the fake event. [longer explanation]                   |
+| blend_frac | Light emitted by star vs. light emitted by surrounding patch of sky |
+| rng        | Used to create random noise                                         |
+| A          | Magnification at each time                                          |
 
 Calling np.median(F_obs) gets the average brightness of this patch of sky. The blend_frac procedure ensures that we only magnify the flux contribution of a single star, not the entire patch.
 
-### Customizing events
+## Customizing events
 
 MulensModel has multiple parameters per event. I'm using the default presets, but plan to make my own events in the future. [source: Claude]
 
 |Parameter|Meaning|Units|How we use it|
 |---|---|---|---|
-|`t_0`|The moment the source passes closest to the lens's center of mass: the peak|Days (BJD)|Uniform inside an observed season|
-|`u_0`|That closest distance: small means a tall, sharp peak, large means a low, broad bump|Einstein radii|±0–1.5; the sign matters once parallax is on|
-|`t_E`|The Einstein timescale: how long it takes to cross one Einstein radius, so the event's width|Days|Per class: 15 min = 0.0104 d, up to 1,000 d for black holes|
-|`pi_E_N`, `pi_E_E`|North and east components of the microlensing parallax vector. Its size says how much the observer's own motion distorts the event, and its direction is the direction of the lens's motion relative to the source|Dimensionless|Black hole 0–0.1; nearby lens 1,000–10,000|
-|`t_0_par`|Reference time for the parallax calculation: fixed, not fitted, and defaulting to t_0|Days|Leave it at t_0|
-|`rho`|The source star's radius as a fraction of the Einstein radius, which rounds off the peak|Einstein radii|Free-floating-planet impostor class only (0.1–3)|
+|t_0|The moment the source passes closest to the lens's center of mass: the peak|Days (BJD)|Uniform inside an observed season|
+|u_0|That closest distance: small means a tall, sharp peak, large means a low, broad bump|Einstein radii|±0–1.5; the sign matters once parallax is on|
+|t_E|The Einstein timescale: how long it takes to cross one Einstein radius, so the event's width|Days|Per class: 15 min = 0.0104 d, up to 1,000 d for black holes|
+|pi_E_N, pi_E_E|North and east components of the microlensing parallax vector. Its size says how much the observer's own motion distorts the event, and its direction is the direction of the lens's motion relative to the source|Dimensionless|Black hole 0–0.1; nearby lens 1,000–10,000|
+|t_0_par|Reference time for the parallax calculation: fixed, not fitted, and defaulting to t_0|Days|Leave it at t_0|
+|rho|The source star's radius as a fraction of the Einstein radius, which rounds off the peak|Einstein radii|Free-floating-planet impostor class only (0.1–3)|
+
 Some parameters are shared by all events:
 
 |Argument|Where|Meaning|
 |---|---|---|
-|`coords`|`mm.Model(params, coords=...)`|The event's sky position (RA, Dec). Required for parallax, because how Earth's motion projects onto the event depends on where it is in the sky|
-|`[t_start, method, t_stop]`|`set_magnification_methods(...)`|The window where the slower finite-source calculation runs, e.g. t_0 ± 5·ρ·tE. Needed only when `rho` is set|
-|`time`|`get_magnification(time, ...)`|The star's own timestamps, in the same time system as `t_0`|
-|`satellite_skycoord`|`get_magnification(..., satellite_skycoord=...)`|Roman's position at each timestamp. Leave it out for Earth's view|
+|coords|mm.Model(params, coords=...)|The event's sky position (RA, Dec). Required for parallax, because how Earth's motion projects onto the event depends on where it is in the sky|
+|[t_start, method, t_stop]|set_magnification_methods(...)|The window where the slower finite-source calculation runs, e.g. t_0 ± 5·ρ·tE. Needed only when `rho` is set|
+|time|get_magnification(time, ...)|The star's own timestamps, in the same time system as `t_0`|
+|satellite_skycoord|get_magnification(..., satellite_skycoord=...)|Roman's position at each timestamp. Leave it out for Earth's view|
 
-### Why do we use sbi-library?
+## Why do we use sbi-library?
 
 We use Simulation Based Inference for the same reason we use MulensModel. It takes care of the heavy gravitational math that lensing depends on, but in reverse.
 
