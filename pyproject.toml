@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "romanlens"
+version = "0.1.0"
+description = "Microlensing detection and parameter inference for Roman-cadence light curves: real TESS backgrounds, MulensModel injection, a 1D transformer detector and SBI posteriors converted to lens mass and Einstein radius."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.12",
+    "pandas>=2.2",
+    "pyarrow>=15",
+    "astropy>=6.0",
+    "MulensModel>=3.11",
+    "torch>=2.4",
+    "sbi>=0.25",
+    "scikit-learn>=1.5",
+    "matplotlib>=3.8",
+    "pyyaml>=6.0",
+    "tqdm>=4.66",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+romanlens = "romanlens.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"

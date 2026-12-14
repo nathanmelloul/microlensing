@@ -1,0 +1,168 @@
+# romanlens default configuration.
+# Every stage reads this file; override any key on the command line with
+#   romanlens <stage> --config configs/default.yaml --set train.epochs=5
+seed: 20261212
+
+paths:
+  raw_dir: data/raw/tess            # TESS FITS files (deleted after binning unless tess.keep_raw)
+  cache_dir: data/cache             # MAST bulk-download scripts
+  backgrounds: data/processed/backgrounds   # binned real light curves (stars.parquet + arrays.npz)
+  datasets: data/processed/datasets         # simulated train/val/test windows
+  models: models
+  reports: reports
+
+# ---------------------------------------------------------------------------
+# Real backgrounds: TESS SPOC 2-minute light curves (MAST bulk scripts).
+# Stars observed in >= n_consecutive consecutive sectors give ~80 continuous
+# days, enough for one full 70.5-day Roman season window.
+# ---------------------------------------------------------------------------
+tess:
+  sector_ranges: [[1, 13], [27, 39]]   # Cycle 1 and Cycle 3 southern sky (CVZ-rich)
+  n_consecutive: 3
+  n_stars: 2000
+  flux_column: PDCSAP_FLUX            # systematics-corrected; SAP_FLUX keeps more raw systematics
+  download_workers: 8
+  process_workers: 6
+  keep_raw: false                     # delete FITS once binned (each is ~2 MB)
+  min_points_per_bin: 3               # of six 2-min cadences per 12.1-min Roman cadence
+  max_median_err: 0.02                # drop stars noisier than Roman at ~22 mag (TESS noise cannot be removed)
+
+# ---------------------------------------------------------------------------
+# Roman Galactic Bulge Time Domain Survey (GBTDS) observing model.
+# ---------------------------------------------------------------------------
+roman:
+  cadence_min: 12.1                   # F146 cadence
+  season_days: 70.5                   # one high-cadence season
+  # Season start dates (UTC). The first is the planned first high-cadence
+  # season; later dates are approximate placeholders (spring/autumn bulge
+  # windows) used only to vary the Earth-orbit phase seen by annual parallax.
+  season_starts: ["2027-02-13", "2027-08-19", "2028-02-13", "2030-08-19", "2031-02-13", "2031-08-19"]
+  field_galactic: [0.6, -1.5]         # (l, b) deg, approximate GBTDS field centre
+  l2_offset_au: 0.01                  # Roman at Sun-Earth L2 (halo orbit neglected)
+  noise:
+    zeropoint_ab: 27.6                # AB mag giving 1 photon/s in the wide filter
+    exposure_s: 46.8
+    sigma_ref: 0.01                   # fractional precision per exposure ...
+    mag_ref: 21.0                     # ... at this AB magnitude (sets the sky+blend background)
+    floor: 0.001                      # systematics floor (fractional)
+    saturation_mag: 14.8
+  baseline_mag_range: [15.5, 23.0]    # total (source + blend) baseline brightness drawn per window
+
+# ---------------------------------------------------------------------------
+# Simulation: event classes, mixture, detectability cut.
+# ---------------------------------------------------------------------------
+simulation:
+  patch: 32                           # transformer patch length (cadences); window length is rounded up to a multiple
+  # Fraction of examples per source class. Non-lensing classes sum to 0.5.
+  class_mix:
+    control: 0.22                     # untouched real background
+    flare: 0.10                       # synthetic flares added on real background
+    outburst: 0.06                    # dwarf-nova-like outbursts
+    glitch: 0.06                      # single/double-cadence detector outliers
+    variable: 0.06                    # control drawn from the most variable real stars
+    stellar: 0.22                     # ordinary stellar lens (point lens + parallax)
+    bh: 0.08                          # stellar-mass black hole (long tE, small piE)
+    ffp: 0.08                         # free-floating planet (finite source)
+    nearby: 0.04                      # nearby planetary-mass dark lens (minutes, huge piE)
+    binary: 0.08                      # binary lens (planets and stellar binaries)
+  min_delta_chi2: 60.0                # lensing examples must clear this (else redrawn)
+  min_points_3sigma: 2
+  max_redraws: 60
+  n_train: 30000
+  n_val: 5000
+  n_test: 10000
+  split_fractions: [0.70, 0.15, 0.15]
+  workers: 10
+  variable_quantile: 0.85             # "variable" class draws from stars above this variability quantile
+
+# Parameter priors per lensing class (ranges are [low, high]; log-uniform
+# where the key starts with log_). piE is drawn as magnitude (log-uniform)
+# times a uniform direction. t0 is drawn uniformly over the window extended
+# by t0_margin (fraction of the window) on both sides.
+priors:
+  u0_max: 1.5
+  log_fs: [-1.30103, 0.0]             # source flux fraction 0.05 - 1
+  classes:
+    stellar: {log_tE: [0.0, 2.1761],   log_piE: [-1.3, 0.0],  log_rho: [-4.0, -2.0], t0_margin: 0.0}
+    bh:      {log_tE: [2.0, 3.0],      log_piE: [-2.5, -1.0], log_rho: [-5.0, -3.0], t0_margin: 0.3}
+    ffp:     {log_tE: [-1.38, 0.30103], log_piE: [0.7, 2.3],  log_rho: [-1.0, 0.477], t0_margin: 0.0}
+    nearby:  {log_tE: [-2.456, -1.377], log_piE: [3.0, 4.0],  log_rho: [-5.0, -3.0], t0_margin: 0.0}
+  binary:
+    log_tE: [0.3, 2.0]
+    log_q: [-5.0, 0.0]
+    log_s: [-0.5, 0.5]
+    log_rho: [-3.5, -2.0]
+    u0_max: 1.0
+
+impostors:
+  flare: {amp: [0.003, 2.0], fwhm_min: [2.0, 120.0], n_max: 4}      # Davenport (2014) template
+  outburst: {amp: [0.05, 3.0], rise_d: [0.2, 2.0], decay_d: [1.0, 12.0]}
+  glitch: {sigma: [6.0, 60.0], n_max: 3}
+
+# ---------------------------------------------------------------------------
+# 1D transformer detector (conv patch tokenizer + transformer encoder).
+# ---------------------------------------------------------------------------
+model:
+  in_channels: 4
+  stem_channels: 16                   # CPU-sized defaults (~200k parameters, ~0.7 s per batch of 64
+  d_model: 64                         # on 6 cores); on a GPU try stem 32 / d_model 128 / d_ff 256
+  n_layers: 4
+  n_heads: 4
+  d_ff: 128
+  dropout: 0.1                        # heads only (see models/transformer.py)
+  n_classes: 3                        # none / single lens / binary lens
+
+train:
+  device: auto                        # auto | cpu | cuda | mps
+  epochs: 16
+  batch_size: 64
+  lr: 3.0e-4
+  weight_decay: 0.02
+  warmup_steps: 300
+  aux_weight: 0.3                     # weight of the Gaussian parameter head loss
+  patience: 4
+  num_threads: 0                      # 0 = torch default
+  hard_negative_weight: 1.0
+
+# ---------------------------------------------------------------------------
+# Simulation-based inference (sbi NPE) on the transformer embedding.
+# ---------------------------------------------------------------------------
+posterior:
+  n_sims: 60000
+  n_test_sims: 2000
+  # Training prior over single-lens classes (oversamples rare classes).
+  train_weights: {stellar: 0.45, bh: 0.2, ffp: 0.2, nearby: 0.15}
+  # "Physical" prior used to reweight posterior samples for reporting.
+  physical_weights: {stellar: 0.9, bh: 0.01, ffp: 0.07, nearby: 0.02}
+  pi_E_scale: 0.01                    # theta uses asinh(piE / scale)
+  density_estimator: nsf
+  hidden_features: 128
+  num_transforms: 6
+  embedding_hidden: 128
+  batch_size: 256
+  lr: 5.0e-4
+  stop_after_epochs: 20
+  max_epochs: 300
+  n_samples: 2000
+
+# Conversion from (tE, piE, rho) to mass, distance and Einstein radius.
+physics:
+  mu_rel_median_mas_yr: 5.0           # lognormal prior on relative proper motion (bulge lensing)
+  mu_rel_sigma_ln: 0.5
+  source_distance_kpc: [8.0, 1.0]     # normal (mean, sd)
+  theta_star_uas: null                # angular source radius; if set, theta_E = theta_star / rho
+  bh_mass_msun: 2.5                   # P(M > this) reported as black-hole probability
+  bh_cut: {tE_min: 120.0, piE_max: 0.08}
+
+evaluation:
+  pi_real: 1.0e-5                     # natural lensing rate per star per season window
+  fpr_targets: [1.0e-2, 1.0e-3, 1.0e-4]
+  baseline_max_curves: 3000
+  recovery_n: 150
+  coverage_levels: [0.5, 0.68, 0.9, 0.95]
+
+inference:
+  # Windows with less cadence coverage than this are scored but never flagged and
+  # get no posterior: training windows have >= 60% coverage, and near-empty
+  # windows give confident nonsense (e.g. 17 OGLE points in 70 days -> P(lens) 0.85).
+  min_coverage: 0.3

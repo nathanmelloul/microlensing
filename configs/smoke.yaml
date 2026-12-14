@@ -1,0 +1,35 @@
+# Tiny end-to-end run for checking the pipeline (minutes on a laptop CPU).
+# Reuses the real background bank; writes everything else under smoke/ folders.
+#   romanlens dataset  --config configs/smoke.yaml
+#   romanlens train    --config configs/smoke.yaml
+#   romanlens posterior --config configs/smoke.yaml
+#   romanlens evaluate --config configs/smoke.yaml
+paths:
+  datasets: data/smoke/datasets
+  models: data/smoke/models
+  reports: data/smoke/reports
+simulation:
+  n_train: 600
+  n_val: 300
+  n_test: 400
+  workers: 4
+model:
+  stem_channels: 8
+  d_model: 32
+  n_layers: 2
+  n_heads: 4
+  d_ff: 64
+train:
+  epochs: 2
+  batch_size: 32
+  warmup_steps: 10
+  patience: 2
+posterior:
+  n_sims: 600
+  n_test_sims: 120
+  max_epochs: 5
+  stop_after_epochs: 3
+  n_samples: 200
+evaluation:
+  baseline_max_curves: 150
+  recovery_n: 6

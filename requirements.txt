@@ -1,0 +1,21 @@
+# Direct dependencies, pinned to the versions the pipeline was developed and run with (Python 3.12).
+# CPU-only torch on Windows/Linux: pip install torch==2.15.0 --index-url https://download.pytorch.org/whl/cpu
+# Full transitive lock: requirements-lock.txt. Note: sbi renames classes between releases (NPE was SNPE).
+astropy==8.0.3
+astropy-iers-data==0.2026.12.7.0.34.41
+astroquery==0.4.12
+matplotlib==3.11.2
+mulensmodel==3.12.0
+nflows==0.14
+numpy==2.5.5
+pandas==3.1.2
+pyarrow==26.0.1
+pyerfa==2.0.1.5
+pytest==9.2.0
+PyYAML==6.0.4
+sbi==0.28.0
+scikit-learn==1.10.0
+scipy==1.18.1
+torch==2.15.0
+tqdm==4.70.1
+zuko==1.6.0
