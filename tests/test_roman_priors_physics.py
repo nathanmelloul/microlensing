@@ -49,6 +49,20 @@ def test_class_priors_and_theta_round_trip(cls):
         assert back["t_E"] == pytest.approx(p["t_E"]) and back["pi_E_N"] == pytest.approx(p["pi_E_N"])
 
 
+def test_t0_margins_put_some_peaks_outside_the_window():
+    from romanlens.priors import sample_binary
+    rng = np.random.default_rng(5)
+    pc = CFG["priors"]
+    for cls in ("stellar", "bh", "ffp", "nearby", "binary"):
+        m = float((pc["binary"] if cls == "binary" else pc["classes"][cls])["t0_margin"])
+        assert m > 0
+        draw = (lambda: sample_binary(pc, rng, 0.0, 70.0)) if cls == "binary" else \
+            (lambda: sample_single(cls, pc, rng, 0.0, 70.0))
+        f = np.array([draw()["t_0"] / 70.0 for _ in range(4000)])
+        assert f.min() >= -m and f.max() <= 1 + m
+        assert ((f < 0) | (f > 1)).mean() == pytest.approx(2 * m / (1 + 2 * m), abs=0.03)
+
+
 def test_sbi_prior_density_consistent_with_samples():
     prior = single_lens_prior(CFG, "train_weights")
     th = prior.sample((5000,))

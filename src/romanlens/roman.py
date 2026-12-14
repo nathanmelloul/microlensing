@@ -8,6 +8,12 @@ The noise model is a CCD equation calibrated to published survey numbers
 (1 photon/s at AB ~27.6, ~1% precision per exposure at AB ~21, a 1 mmag
 floor, saturation near AB ~14.8). The values are approximate and live in the
 config so they can be updated once real Roman photometry exists.
+
+``exposure_s`` is the exposure length used for exposure averaging of the
+magnification. Photon counts use ``calib_exposure_s`` when it is set: the
+sky + blend background is solved from ``sigma_ref`` at ``mag_ref``, which pins
+the noise at that one magnitude only, so changing the photon-count exposure
+reshapes sigma(mag) everywhere else.
 """
 from __future__ import annotations
 
@@ -24,6 +30,7 @@ from astropy.time import Time
 class RomanNoise:
     zeropoint_ab: float = 27.6
     exposure_s: float = 46.8
+    calib_exposure_s: float | None = None
     sigma_ref: float = 0.01
     mag_ref: float = 21.0
     floor: float = 0.001
@@ -31,11 +38,15 @@ class RomanNoise:
 
     @classmethod
     def from_cfg(cls, cfg) -> "RomanNoise":
-        return cls(**{k: float(v) for k, v in dict(cfg).items()})
+        return cls(**{k: (None if v is None else float(v)) for k, v in dict(cfg).items()})
+
+    @property
+    def photometry_exposure_s(self) -> float:
+        return self.exposure_s if self.calib_exposure_s is None else self.calib_exposure_s
 
     def photons(self, mag) -> np.ndarray:
-        """Photons collected in one exposure from a source of AB magnitude ``mag``."""
-        return 10.0 ** (-0.4 * (np.asarray(mag, float) - self.zeropoint_ab)) * self.exposure_s
+        """Photons per exposure from a source of AB magnitude ``mag`` (noise calibration)."""
+        return 10.0 ** (-0.4 * (np.asarray(mag, float) - self.zeropoint_ab)) * self.photometry_exposure_s
 
     @property
     def background_photons(self) -> float:

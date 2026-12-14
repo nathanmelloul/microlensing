@@ -106,6 +106,8 @@ class Simulator:
         self.min_n3 = int(s["min_points_3sigma"])
         self.max_redraws = int(s["max_redraws"])
         self.var_q = float(s["variable_quantile"])
+        self.avg_tE_max = float(s.get("exposure_avg_tE_max_d", 0.5))
+        self.avg_n_sub = int(s.get("exposure_avg_n_sub", 5))
         self.grids = [self.survey.grid(k) for k in range(self.survey.n_seasons)]
         self.n_numerical_failures = 0
         lo = min(g[0] for g in self.grids) - 2 * self.survey.window_days
@@ -127,14 +129,25 @@ class Simulator:
                          "tmag": float(star["tmag"]), "var_index": float(star["var_index"])}
 
     def _event_delta(self, cls: str, params: dict, times: np.ndarray) -> np.ndarray:
+        """Flux change f_s (A - 1) at ``times``.
+
+        Exposure averaging follows the event timescale, not the class: events with
+        tE < ``simulation.exposure_avg_tE_max_d`` average A over ``exposure_avg_n_sub``
+        steps of one exposure, within the time range where A changes (source disc,
+        caustics and wings); elsewhere, and for longer events, A is taken at
+        mid-exposure.
+        """
         kind = "binary" if cls == "binary" else "single"
         model = build_model(params, self.survey.coords, kind)
-        if cls == "nearby":
-            tE = params["t_E"]
-            A = magnification(model, times, n_sub=5, t_exp_d=self.noise.exposure_s / 86400.0,
-                              sub_window=(params["t_0"] - 8 * tE, params["t_0"] + 8 * tE))
+        min_A = 0.0 if kind == "binary" else 1.0 - 1e-3
+        tE = params["t_E"]
+        if tE < self.avg_tE_max:
+            rho = float(params.get("rho", 0.0))
+            reach = 8.0 + rho if kind == "single" else 8.0 + abs(params["s"] - 1.0 / params["s"]) + 10.0 * rho
+            A = magnification(model, times, n_sub=self.avg_n_sub, t_exp_d=self.noise.exposure_s / 86400.0,
+                              sub_window=(params["t_0"] - reach * tE, params["t_0"] + reach * tE), min_A=min_A)
         else:
-            A = magnification(model, times, min_A=0.0 if kind == "binary" else 1.0 - 1e-3)
+            A = magnification(model, times, min_A=min_A)
         return params["fs"] * (A - 1.0)
 
     def _draw_event(self, cls: str, rng, t_start: float):

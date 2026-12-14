@@ -57,8 +57,9 @@ def sample_single(cls: str, pcfg, rng: np.random.Generator, t_start: float,
 def sample_binary(pcfg, rng: np.random.Generator, t_start: float, window_days: float) -> dict:
     """Binary lens: planets (small q) through stellar binaries (q ~ 1), no parallax."""
     b = pcfg["binary"]
+    margin = float(b.get("t0_margin", 0.0))
     return {
-        "t_0": t_start + window_days * rng.uniform(0.0, 1.0),
+        "t_0": t_start + window_days * rng.uniform(-margin, 1.0 + margin),
         "u_0": float(rng.uniform(-b["u0_max"], b["u0_max"])),
         "t_E": 10.0 ** _u(rng, b["log_tE"]),
         "s": 10.0 ** _u(rng, b["log_s"]),

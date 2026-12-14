@@ -39,7 +39,7 @@ romanlens evaluate           # metrics, baselines, figures -> reports/REPORT.md
 romanlens infer --input lightcurves.parquet --output candidates.csv
 python scripts/run_ogle_event.py        # real event: OGLE-2011-BLG-0462
 python scripts/ogle_cadence_test.py     # same event at OGLE vs Roman cadence
-pytest                                  # 29 tests
+pytest                                  # 37 tests
 ```
 
 `configs/smoke.yaml` runs every stage end to end in a few minutes on a tiny
@@ -81,19 +81,48 @@ control come from the same split by construction.
   approximate and only set the Earth-orbit phase for annual parallax).
 * Field: (l, b) = (0.6, -1.5) deg.
 * Noise: CCD equation calibrated to published numbers (1 photon/s at AB 27.6,
-  46.8 s exposures, ~1% per exposure at AB 21, 1 mmag floor, saturation at
-  AB 14.8). Magnified points get the extra photon noise of the extra light;
-  saturated cadences are masked.
+  ~1% per exposure at AB 21, 1 mmag floor, saturation at AB 14.8). Magnified
+  points get the extra photon noise of the extra light; saturated cadences are
+  masked.
+* Exposure (v1.1): `roman.noise.exposure_s` is 66.9 s, the current GBTDS F146
+  design, and sets the exposure-averaging length. Photon counts still use the
+  v1.0 calibration exposure (`calib_exposure_s: 46.8`): the sky + blend
+  background is solved from `sigma_ref` at `mag_ref`, which pins the noise at
+  AB 21 only, and recomputing photon counts for 66.9 s would have moved it by
+  -10% at AB 19 and +10% at AB 23. Keeping the calibration exposure makes the
+  per-exposure noise identical to v1.0 at every magnitude (tested), so v1.0 and
+  v1.1 differ only in the injection changes.
 
 ## Event classes (`priors.py`, `configs/default.yaml`)
 
 | class | blocks | tE | abs(piE) | rho | notes |
 |---|---|---|---|---|---|
 | stellar | point lens + annual parallax + finite source | 1-150 d | 0.05-1 | 1e-4-1e-2 | |
-| bh | same | 100-1000 d | 0.003-0.1 | 1e-5-1e-3 | t0 may lie up to 0.3 window outside the season |
+| bh | same | 100-1000 d | 0.003-0.1 | 1e-5-1e-3 | |
 | ffp | same, large source | 1-48 h | 5-200 | 0.1-3 | Lee (2009) finite source |
-| nearby | same + exposure averaging | 5-60 min | 1e3-1e4 | 1e-5-1e-3 | 1-10 cadences |
+| nearby | same | 5-60 min | 1e3-1e4 | 1e-5-1e-3 | 1-10 cadences |
 | binary | binary lens (VBBL) | 2-100 d | - | 3e-4-1e-2 | q 1e-5-1, s 0.3-3 |
+
+**Peaks outside the window (v1.1).** t0 is drawn uniformly over the window
+widened by `t0_margin` window-lengths on each side: stellar 0.5, bh 0.5, ffp
+0.06, nearby 0.002, binary 0.1 (`priors.binary.t0_margin`; v1.0 hard-coded
+binaries to [0, 1] and used 0 for every class except black holes, 0.3). Events
+whose peak lies outside the window are seen only in a rising or falling wing,
+cut off at the window edge as in real data. Magnification is evaluated
+pointwise at each cadence, so injecting into a longer light curve and then
+cutting the window gives exactly the same window (tested for an event peaking
+outside it). Wing-only draws that fail the detectability cut are redrawn like
+any other undetectable draw; they are never kept as non-lensing examples
+(tested). The sbi prior's t0 support widens with the margins (-0.5 to 1.5).
+
+**Exposure averaging (v1.1)** follows the timescale, not the class: every
+event with tE < `simulation.exposure_avg_tE_max_d` (0.5 d) averages A over 5
+sub-steps of one 66.9 s exposure within (8 + rho) tE of t0 (plus the caustic
+extent for binaries); longer events use the mid-exposure value. v1.0 averaged
+nearby lenses only, over 46.8 s. With the current priors this covers all
+nearby lenses and the ~64% of free-floating planets (before the detectability
+cut) with tE < 0.5 d. For a free-floating planet it changes the peak flux by
+about 1% of the baseline flux at tE ≈ 1 h and about 0.04% at tE ≈ 5 h.
 
 u0 uniform in +/-1.5 (sign kept), piE direction uniform, source flux fraction
 f_s log-uniform 0.05-1. Lensing examples must pass a detectability cut
@@ -235,6 +264,9 @@ combinations a season constrains.
   cadence away). Large-rho events use `finite_source_uniform_Lee09`.
 * **Binary lenses can demagnify** (A < 1 in minor-image troughs), so the A >= 1
   assertion applies to single lenses only.
+* **Exposure length vs. noise calibration (v1.1).** The 66.9 s exposure is used
+  for exposure averaging; the noise curve keeps the v1.0 photon-count
+  calibration (see the Roman observing model above).
 * **Detectability uses a fitted flat line**, not the true baseline: a long event
   that lifts the whole window uniformly is invisible after normalisation and must
   not be labelled detectable.
@@ -269,3 +301,9 @@ combinations a season constrains.
   a free-floating planet with the same mass and distance give identical curves.
 * Mass is prior-dependent unless theta_E is measured (finite source with a
   known source radius, or astrometric microlensing).
+* The noise model is not recalibrated for the 66.9 s exposure: it keeps the
+  v1.0 sigma(mag) curve. A recalibration needs the published GBTDS per-exposure
+  precision and sky background for the current design.
+* Blending fractions are log-uniform and independent of brightness, and each
+  light curve is processed alone. The HST-catalogue blending model and the
+  cross-light-curve checks are planned for v2 (`docs/ROADMAP.md`).
