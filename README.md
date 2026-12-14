@@ -1,4 +1,4 @@
-## Why did I do this?
+## Why do I want this?
 
 As you may know, the Nancy Grace Roman telescope launched this August. For someone interested in microlensing, this is cause for huge celebration. Why?
 
