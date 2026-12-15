@@ -20,7 +20,7 @@ import pandas as pd
 import torch
 
 from ..physics import lens_quantities
-from ..posterior import load_posterior, physical_weights, sample_posterior
+from ..posterior import load_posterior, physical_weights, sample_posterior, sbi_dir
 from ..priors import N_THETA, THETA_LABELS, THETA_NAMES, single_lens_prior, theta_to_physical
 from .metrics import central_interval_coverage, roc_auc, sbc_ranks
 
@@ -33,9 +33,9 @@ def run_calibration(cfg, n_samples: int | None = None) -> dict:
     s = float(pc["pi_E_scale"])
     levels = [float(x) for x in cfg["evaluation"]["coverage_levels"]]
     n_samples = int(n_samples or pc["n_samples"])
-    sbi_dir = cfg.path("datasets").parent / "sbi"
-    z = np.load(sbi_dir / "sbi_test.npz")
-    meta = pd.read_parquet(sbi_dir / "sbi_test_meta.parquet")
+    d = sbi_dir(cfg)
+    z = np.load(d / "sbi_test.npz")
+    meta = pd.read_parquet(d / "sbi_test_meta.parquet")
     theta, x = z["theta"].astype(np.float32), z["x"].astype(np.float32)
     posterior, _ = load_posterior(cfg.path("models") / "posterior.pt")
     prior = single_lens_prior(cfg, "train_weights")

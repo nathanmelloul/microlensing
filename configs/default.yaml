@@ -10,6 +10,8 @@ paths:
   datasets: data/processed/datasets         # simulated train/val/test windows
   models: models
   reports: reports
+  sets: data/sets                   # named, frozen data sets (romanlens dataset --new; see sets.py)
+  runs: runs                        # training runs on a set: runs/<set>/<run>/ (romanlens train --data)
 
 # ---------------------------------------------------------------------------
 # Real backgrounds: TESS SPOC 2-minute light curves (MAST bulk scripts).
@@ -124,9 +126,11 @@ model:
   d_ff: 128
   dropout: 0.1                        # heads only (see models/transformer.py)
   n_classes: 3                        # none / single lens / binary lens
+  attention: auto                     # auto (decomposed softmax on ROCm GPUs, stock elsewhere) | stock | decomposed
 
 train:
   device: auto                        # auto | cpu | cuda | mps
+  seed: null                          # weights and batch order; null = the data seed
   epochs: 16
   batch_size: 64
   lr: 3.0e-4

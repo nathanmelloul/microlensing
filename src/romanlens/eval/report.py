@@ -18,19 +18,22 @@ from ..constants import LENS_CLASSES, NONLENS_CLASSES
 from ..dataset import WindowDataset
 from ..models.predict import predict_dataset, resolve_device, summary_features
 from ..models.transformer import load_detector
+from ..posterior import file_sha1
 from .baselines import FEATURE_NAMES, MatchedFilter, feature_matrix
 from .metrics import (binned_efficiency, rate_per_million, roc_auc, roc_curve, threshold_at_fpr)
 
 log = logging.getLogger(__name__)
 
 
-def _cached_predictions(model, ds, path, device):
+def _cached_predictions(model, ds, path, device, detector_sha1: str = ""):
+    """Detector outputs on a split, cached; the cache is used only for the same detector."""
     if path.exists():
         z = np.load(path)
-        if len(z["probs"]) == len(ds):
-            return {k: z[k] for k in z.files}
+        same = "detector_sha1" in z.files and str(z["detector_sha1"]) == detector_sha1
+        if same and len(z["probs"]) == len(ds):
+            return {k: z[k] for k in z.files if k != "detector_sha1"}
     pred = predict_dataset(model, ds, batch_size=128, device=device)
-    np.savez(path, **pred)
+    np.savez(path, **pred, detector_sha1=np.array(detector_sha1))
     return pred
 
 
@@ -70,13 +73,15 @@ def run_evaluation(cfg) -> dict:
     rep.mkdir(parents=True, exist_ok=True)
     ev = cfg["evaluation"]
     device = resolve_device(str(cfg["train"]["device"]))
-    model, ckpt = load_detector(cfg.path("models") / "detector.pt", device)
+    det_path = cfg.path("models") / "detector.pt"
+    model, ckpt = load_detector(det_path, device)
+    det_sha1 = file_sha1(det_path)
     root = cfg.path("datasets")
     val = WindowDataset(root / "val", in_memory=False)
     test = WindowDataset(root / "test", in_memory=False)
     cad = float(cfg["roman"]["cadence_min"]) / 1440.0
-    pv = _cached_predictions(model, val, rep / "pred_val.npz", device)
-    pt = _cached_predictions(model, test, rep / "pred_test.npz", device)
+    pv = _cached_predictions(model, val, rep / "pred_val.npz", device, det_sha1)
+    pt = _cached_predictions(model, test, rep / "pred_test.npz", device, det_sha1)
     s_val, s_test = 1 - pv["probs"][:, 0], 1 - pt["probs"][:, 0]
     y_val = (val.meta["label"] > 0).to_numpy()
     y_test = (test.meta["label"] > 0).to_numpy()

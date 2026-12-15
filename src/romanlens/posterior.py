@@ -29,8 +29,8 @@ import numpy as np
 import torch
 import torch.nn as nn
 
-from .dataset import _init_worker, _work, class_schedule, SPLIT_IDS
-from .models.predict import predict_arrays, resolve_device, summary_features
+from .dataset import SBI_SPLITS, WindowDataset, _init_worker, _work, class_schedule, SPLIT_IDS
+from .models.predict import predict_arrays, predict_dataset, resolve_device, summary_features
 from .models.transformer import load_detector
 from .priors import N_THETA, single_lens_prior
 
@@ -90,6 +90,29 @@ def simulate_summaries(cfg, model, seed_split: str, bank_split: str, n: int, wor
     flush()
     import pandas as pd
     return theta, feats, probs, pd.DataFrame(metas)
+
+
+def encode_stored(model, split_dir: Path, device="cpu"):
+    """Encode a stored posterior split (``dataset.sbi_split``) with the detector: no simulation."""
+    ds = WindowDataset(split_dir, in_memory=False)
+    pred = predict_dataset(model, ds, batch_size=256, device=device)
+    return ds.theta.astype(np.float32), summary_features(pred), pred["probs"].astype(np.float32), ds.meta
+
+
+def sbi_dir(cfg) -> Path:
+    """Where encoded (theta, x) pairs go: ``paths.sbi`` (a run's own folder) or next to the datasets."""
+    if cfg["paths"].get("sbi"):
+        return cfg.path("sbi")
+    return cfg.path("datasets").parent / "sbi"
+
+
+def file_sha1(path: Path) -> str:
+    import hashlib
+    h = hashlib.sha1()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
 
 
 # ---------------------------------------------------------------------------
@@ -178,22 +201,34 @@ def load_posterior(path: Path):
 def train_posterior(cfg) -> Path:
     pc = cfg["posterior"]
     device = resolve_device(str(cfg["train"]["device"]))
-    model, ckpt = load_detector(cfg.path("models") / "detector.pt", device)
+    det_path = cfg.path("models") / "detector.pt"
+    model, ckpt = load_detector(det_path, device)
+    det_sha1 = file_sha1(det_path)
     workers = int(cfg["simulation"]["workers"])
-    sbi_dir = cfg.path("datasets").parent / "sbi"
-    sbi_dir.mkdir(parents=True, exist_ok=True)
-    for seed_split, bank_split, n in (("sbi", "train", int(pc["n_sims"])),
-                                      ("sbi_test", "test", int(pc["n_test_sims"]))):
-        out = sbi_dir / f"{seed_split}.npz"
+    out_dir = sbi_dir(cfg)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    for seed_split, bank_split, n_key in SBI_SPLITS:
+        n = int(pc[n_key])
+        out = out_dir / f"{seed_split}.npz"
         if out.exists():
-            log.info("reusing %s", out)
-            continue
+            # Features depend on the detector: reuse them only if this detector made them.
+            z = np.load(out)
+            if "detector_sha1" in z.files and str(z["detector_sha1"]) == det_sha1 and len(z["theta"]) == n:
+                log.info("reusing %s (same detector)", out)
+                continue
+            log.info("%s was encoded by another detector; encoding again", out)
         t0 = time.time()
-        th, x, probs, meta = simulate_summaries(cfg, model, seed_split, bank_split, n, workers, device)
-        np.savez(out, theta=th, x=x, probs=probs)
-        meta.to_parquet(sbi_dir / f"{seed_split}_meta.parquet", index=False)
-        log.info("%s: %d simulations in %.0fs", seed_split, n, time.time() - t0)
-    z = np.load(sbi_dir / "sbi.npz")
+        stored = cfg.path("datasets") / seed_split
+        if (stored / "info.json").exists():
+            th, x, probs, meta = encode_stored(model, stored, device)
+            how = f"encoded {len(th)} stored simulations from {stored}"
+        else:
+            th, x, probs, meta = simulate_summaries(cfg, model, seed_split, bank_split, n, workers, device)
+            how = f"simulated and encoded {n} windows"
+        np.savez(out, theta=th, x=x, probs=probs, detector_sha1=np.array(det_sha1))
+        meta.to_parquet(out_dir / f"{seed_split}_meta.parquet", index=False)
+        log.info("%s: %s in %.0fs", seed_split, how, time.time() - t0)
+    z = np.load(out_dir / "sbi.npz")
     t0 = time.time()
     posterior, prior, summary = train_npe(cfg, z["theta"], z["x"])
     log.info("NPE trained in %.0fs", time.time() - t0)

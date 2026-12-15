@@ -50,6 +50,41 @@ Every stage reads `configs/default.yaml`; override any key with
 seeded per example (`seed`, split, index), so any dataset can be regenerated
 exactly.
 
+### Named data sets and runs (`sets.py`)
+
+All simulation is CPU work. A *data set* does it once and is then read-only, so
+training runs (CPU, GPU, different GPU settings, different training seeds) can be
+compared on exactly the same windows:
+
+```bash
+romanlens dataset --new                 # fresh random seed every time -> data/sets/<id>/ (~4.5 GB)
+romanlens dataset --new --seed 123      # recreate a set exactly; --name ID names it (and resumes it)
+romanlens sets                          # list sets and the runs on each
+romanlens train --data ID --run gpu-a   # -> runs/ID/gpu-a/{run.json,models,reports,sbi}
+romanlens all --data ID --run gpu-a     # train -> posterior -> evaluate
+romanlens compare --data ID             # every run of the set scored on the CPU, side by side
+```
+
+- A set holds train / val / test **and** the 62k posterior simulations as stored
+  light curves. The posterior stage only encodes them with the run's detector
+  (seconds on a GPU) instead of simulating them again for every detector (~28 min).
+- Background stars keep their fixed train / test split, so a new set never puts
+  test stars into training.
+- A run on a set always uses the set's data settings (`roman`, `simulation`,
+  `priors`, `impostors`, `tess`, posterior prior) and its seed; `train.seed` sets
+  the initial weights and batch order (default: the data seed).
+- `run.json` records the device, torch / HIP versions, `amdgpu cwsr_enable`, GPU
+  environment variables, the attention path, skipped non-finite steps, timings and
+  metrics. A failed stage is recorded there too.
+- `model.attention`: `auto` (step-by-step softmax on ROCm GPUs, see
+  `models/transformer.py`), `stock` (torch's fused kernel, for fault experiments) or
+  `decomposed`.
+- To judge whether a GPU run is accurate enough, compare it with the spread of two
+  or three CPU runs that differ only in `train.seed`.
+- `v11-base` is the v1.1 data registered as a set (seed 20261212);
+  `data/processed/datasets` links to it, so commands without `--data` read the same
+  files. `cpu-archive` on it is the CPU-trained v1.1 detector.
+
 ## Data: why TESS, and how it becomes Roman-like
 
 RMDC26 was ruled out because every curve contains an event (no controls, no

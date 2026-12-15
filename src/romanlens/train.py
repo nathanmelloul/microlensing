@@ -79,8 +79,11 @@ def evaluate_loader(model, loader, class_w, aux_weight, device) -> dict:
 
 def train_detector(cfg) -> dict:
     t_cfg = cfg["train"]
-    torch.manual_seed(int(cfg["seed"]))
-    np.random.seed(int(cfg["seed"]) % (2**32))
+    # train.seed (initial weights, batch order) defaults to the data seed; set it to repeat a run
+    # on the same data with a different initialisation.
+    t_seed = int(cfg["seed"]) if t_cfg.get("seed") is None else int(t_cfg["seed"])
+    torch.manual_seed(t_seed)
+    np.random.seed(t_seed % (2**32))
     if int(t_cfg.get("num_threads", 0)) > 0:
         torch.set_num_threads(int(t_cfg["num_threads"]))
     device = resolve_device(str(t_cfg["device"]))
@@ -97,7 +100,7 @@ def train_detector(cfg) -> dict:
     class_w = torch.tensor(counts.sum() / (len(counts) * np.maximum(counts, 1)), dtype=torch.float32,
                            device=device)
     bs = int(t_cfg["batch_size"])
-    g = torch.Generator().manual_seed(int(cfg["seed"]))
+    g = torch.Generator().manual_seed(t_seed)
     train_loader = DataLoader(train_ds, batch_size=bs, shuffle=True, drop_last=True, generator=g)
     val_loader = DataLoader(val_ds, batch_size=2 * bs, shuffle=False)
     opt = torch.optim.AdamW(model.parameters(), lr=float(t_cfg["lr"]),
@@ -115,6 +118,7 @@ def train_detector(cfg) -> dict:
     for epoch in range(1, epochs + 1):
         model.train()
         run = run_c = run_a = 0.0
+        skipped = 0
         t_ep = time.time()
         for step, batch in enumerate(train_loader, 1):
             b = _batch_to(batch, device)
@@ -122,7 +126,18 @@ def train_detector(cfg) -> dict:
             loss, lc, la = _losses(out, b, class_w, aux_w)
             opt.zero_grad(set_to_none=True)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
+            if not (torch.isfinite(loss) and torch.isfinite(gnorm)):
+                # A transient GPU fault (or a real blow-up) must not reach the weights. Skip the
+                # update; a few skips are tolerable, a steady stream means real divergence.
+                skipped += 1
+                log.warning("epoch %d step %d: non-finite loss/grad, update skipped (%d this epoch)",
+                            epoch, step, skipped)
+                if skipped > max(5, len(train_loader) // 100):
+                    raise RuntimeError(f"{skipped} non-finite steps in epoch {epoch}; training diverged "
+                                       "or the GPU is still producing bad results")
+                sched.step()
+                continue
             opt.step()
             sched.step()
             run += loss.item(); run_c += lc.item(); run_a += la.item()
@@ -134,7 +149,7 @@ def train_detector(cfg) -> dict:
         val = evaluate_loader(model, val_loader, class_w, aux_w, device)
         rec = {"epoch": epoch, "train_loss": run / len(train_loader), "train_cls": run_c / len(train_loader),
                "train_aux": run_a / len(train_loader), **{f"val_{k}": v for k, v in val.items()},
-               "lr": sched.get_last_lr()[0], "seconds": time.time() - t_ep}
+               "lr": sched.get_last_lr()[0], "seconds": time.time() - t_ep, "skipped_steps": skipped}
         history.append(rec)
         log.info("epoch %d: train %.4f | val loss %.4f cls %.4f aux %.4f acc %.4f auc %.5f tpr@1e-2 %.4f (%.0fs)",
                  epoch, rec["train_loss"], val["loss"], val["loss_cls"], val["loss_aux"], val["acc"],
@@ -152,6 +167,8 @@ def train_detector(cfg) -> dict:
                 break
     ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     ckpt["history"] = history
+    ckpt["train_seconds"] = time.time() - t_start
+    ckpt["train_seed"] = t_seed
     torch.save(ckpt, ckpt_path)
     rep = cfg.path("reports")
     rep.mkdir(parents=True, exist_ok=True)

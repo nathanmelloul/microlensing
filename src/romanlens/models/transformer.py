@@ -29,6 +29,107 @@ import torch.nn.functional as F
 from ..features import N_CHANNELS, window_features
 
 
+def _on_rocm(t: torch.Tensor) -> bool:
+    return t.is_cuda and torch.version.hip is not None
+
+
+# Which attention EncoderLayer computes (``model.attention`` in the config):
+#   auto        decomposed on ROCm GPUs, stock everywhere else
+#   stock       always torch's own layer (fused softmax kernel; for GPU fault experiments)
+#   decomposed  always the explicit max/exp/sum/div path (any device)
+ATTENTION_MODES = ("auto", "stock", "decomposed")
+_attention_mode = "auto"
+
+
+def set_attention_mode(mode: str) -> None:
+    global _attention_mode
+    if mode not in ATTENTION_MODES:
+        raise ValueError(f"model.attention must be one of {ATTENTION_MODES}, got {mode!r}")
+    _attention_mode = mode
+
+
+def attention_path(device) -> str:
+    """'stock' or 'decomposed': what EncoderLayer computes on ``device`` in the current mode."""
+    if _attention_mode != "auto":
+        return _attention_mode
+    rocm = torch.device(device).type == "cuda" and torch.version.hip is not None
+    return "decomposed" if rocm else "stock"
+
+
+def _use_decomposed(t: torch.Tensor) -> bool:
+    if _attention_mode != "auto":
+        return _attention_mode == "decomposed"
+    return _on_rocm(t)
+
+
+def decomposed_softmax(scores: torch.Tensor, dim: int = -1) -> torch.Tensor:
+    """Softmax built from max / exp / sum / div instead of the fused softmax kernel.
+
+    On the community gfx1010 (RX 5700 XT) ROCm build, the fused softmax kernel that attention
+    uses (rows of ~265 keys) intermittently returns NaN, while elementwise ops and reductions
+    test clean. This path only uses the latter, forward and backward. Subtracting a detached
+    row max is exact (softmax is shift-invariant). Fully masked rows give 0, like
+    torch's _safe_softmax, instead of NaN.
+    """
+    m = scores.amax(dim, keepdim=True).detach()
+    m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
+    e = torch.exp(scores - m)
+    return e / e.sum(dim, keepdim=True).clamp_min(torch.finfo(e.dtype).tiny)
+
+
+def _as_additive_mask(mask: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
+    if mask is None:
+        return None
+    if mask.dtype == torch.bool:   # True = do not attend
+        return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill(mask, float("-inf"))
+    return mask.to(dtype)
+
+
+class EncoderLayer(nn.TransformerEncoderLayer):
+    """nn.TransformerEncoderLayer with the same parameters (checkpoints load unchanged).
+
+    On a ROCm GPU, self-attention is computed explicitly with ``decomposed_softmax`` and the
+    eval-time fast path (``_transformer_encoder_layer_fwd``, which uses the same fused masked
+    softmax) is skipped. Elsewhere (CPU, CUDA) it is the stock layer.
+    """
+
+    def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
+        if not _use_decomposed(src):
+            return super().forward(src, src_mask=src_mask, src_key_padding_mask=src_key_padding_mask,
+                                   is_causal=is_causal)
+        x = src
+        if self.norm_first:
+            x = x + self._explicit_sa_block(self.norm1(x), src_mask, src_key_padding_mask)
+            x = x + self._ff_block(self.norm2(x))
+        else:
+            x = self.norm1(x + self._explicit_sa_block(x, src_mask, src_key_padding_mask))
+            x = self.norm2(x + self._ff_block(x))
+        return x
+
+    def _explicit_sa_block(self, x, attn_mask, key_padding_mask):
+        mha = self.self_attn
+        if not mha.batch_first:
+            x = x.transpose(0, 1)
+        B, T, D = x.shape
+        H = mha.num_heads
+        q, k, v = (F.linear(x, mha.in_proj_weight, mha.in_proj_bias)
+                   .view(B, T, 3, H, D // H).permute(2, 0, 3, 1, 4))          # each [B, H, T, hd]
+        scores = (q @ k.transpose(-2, -1)) * (D // H) ** -0.5               # [B, H, T, T]
+        am = _as_additive_mask(attn_mask, scores.dtype)
+        if am is not None:
+            scores = scores + am
+        kpm = _as_additive_mask(key_padding_mask, scores.dtype)
+        if kpm is not None:
+            scores = scores + kpm[:, None, None, :]
+        p = decomposed_softmax(scores, -1)
+        if self.training and mha.dropout > 0:
+            p = F.dropout(p, mha.dropout)
+        out = mha.out_proj((p @ v).transpose(1, 2).reshape(B, T, D))
+        if not mha.batch_first:
+            out = out.transpose(0, 1)
+        return self.dropout1(out)
+
+
 def sinusoidal_time_features(t_days: torch.Tensor, n_freq: int = 16,
                              p_min: float = 0.05, p_max: float = 400.0) -> torch.Tensor:
     periods = torch.logspace(math.log10(p_min), math.log10(p_max), n_freq, dtype=torch.float32)
@@ -61,7 +162,7 @@ class LightCurveTransformer(nn.Module):
         # No dropout inside the encoder: on CPU the Bernoulli masks over the attention
         # matrices cost as much as the rest of the step. Regularisation comes from
         # weight decay, fresh noise per example and dropout in the heads.
-        layer = nn.TransformerEncoderLayer(d_model, n_heads, d_ff, 0.0, activation="gelu",
+        layer = EncoderLayer(d_model, n_heads, d_ff, 0.0, activation="gelu",
                                            batch_first=True, norm_first=True)
         self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
         self.norm = nn.LayerNorm(d_model)

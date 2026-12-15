@@ -1,0 +1,269 @@
+diff --git a/scripts/gpu_softmax_diag.py b/scripts/gpu_softmax_diag.py
+new file mode 100644
+index 0000000..427b8f0
+--- /dev/null
++++ b/scripts/gpu_softmax_diag.py
+@@ -0,0 +1,139 @@
++"""Stress test for the intermittent attention-softmax NaN on the gfx1010 (RX 5700 XT) ROCm build.
++
++Repeats the detector's attention softmax (rows of 265 keys with -inf padding) many times on the
++GPU against one CPU reference and counts bad calls, for:
++
++  fused      torch.softmax: the kernel the stock attention uses (expected to fault)
++  sentinel   the same kernel writing into a buffer pre-filled with 7.0; a 7.0 left in the output
++             means the kernel skipped elements (a launch / warp-size bug), NaN means it computed
++             garbage (hardware, driver or compiler hazard)
++  decomposed max/exp/sum/div softmax used by the patched EncoderLayer (should be 0)
++  layer      one patched encoder layer, forward + backward, vs the same layer on the CPU
++
++A call is "bad" if any output is non-finite OR differs from the CPU reference by more than --tol
++(silent wrong values count too, not just NaN).
++
++    python scripts/gpu_softmax_diag.py                  # 3000 repeats each
++    python scripts/gpu_softmax_diag.py --repeats 20000  # tighter bound on the decomposed path
++    AMD_SERIALIZE_KERNEL=3 python scripts/gpu_softmax_diag.py   # faults gone => a race, not math
++"""
++from __future__ import annotations
++
++import argparse
++import os
++import platform
++import sys
++import time
++from pathlib import Path
++
++import torch
++
++sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
++from romanlens.models.transformer import EncoderLayer, decomposed_softmax  # noqa: E402
++
++
++def env_report(dev):
++    p = torch.cuda.get_device_properties(dev)
++    cwsr = Path("/sys/module/amdgpu/parameters/cwsr_enable")
++    print(f"torch {torch.__version__}  hip {torch.version.hip}  kernel {platform.release()}")
++    print(f"device {p.name}  arch {getattr(p, 'gcnArchName', '?')}  "
++          f"warp_size {getattr(p, 'warp_size', '?')} (gfx1010 must be 32)")
++    print(f"amdgpu cwsr_enable={cwsr.read_text().strip() if cwsr.exists() else '?'}  " + "  ".join(
++        f"{k}={os.environ.get(k, '-')}" for k in
++        ("HSA_OVERRIDE_GFX_VERSION", "HSA_ENABLE_SDMA", "AMD_SERIALIZE_KERNEL", "HIP_VISIBLE_DEVICES")))
++    if getattr(p, "warp_size", 32) != 32:
++        print("!! runtime warp size is not 32: host launch config and device kernels disagree. "
++              "Unset HSA_OVERRIDE_GFX_VERSION / check the build before anything else.")
++
++
++def classify(out, ref, tol):
++    nonfinite = ~torch.isfinite(out)
++    if nonfinite.any():
++        rows = nonfinite.flatten(0, -2).any(-1)
++        whole = nonfinite.flatten(0, -2)[rows].all(-1).float().mean().item()
++        return f"nan/inf in {int(rows.sum())} rows ({whole:.0%} of them fully bad)"
++    err = (out - ref).abs().max().item()
++    return f"wrong values (max err {err:.2e})" if err > tol else None
++
++
++def run(name, fn, ref, repeats, tol, show=3):
++    bad, shown, t0 = 0, 0, time.time()
++    for i in range(repeats):
++        out = fn()
++        msg = classify(out.float().cpu(), ref, tol)
++        if msg:
++            bad += 1
++            if shown < show:
++                print(f"   {name} call {i}: {msg}")
++                shown += 1
++    rate = f"{bad}/{repeats}" + ("" if bad else f"  (95% upper bound ~1/{repeats // 3})")
++    print(f"{name:<10} bad calls {rate}   {time.time() - t0:.0f}s")
++    return bad
++
++
++def main():
++    ap = argparse.ArgumentParser()
++    ap.add_argument("--repeats", type=int, default=3000)
++    ap.add_argument("--batch", type=int, default=64)
++    ap.add_argument("--tokens", type=int, default=265)   # 264 patches + CLS
++    ap.add_argument("--tol", type=float, default=1e-4)
++    ap.add_argument("--only", default="fused,sentinel,decomposed,layer")
++    a = ap.parse_args()
++    if not torch.cuda.is_available():
++        sys.exit("no GPU visible (is HIP_VISIBLE_DEVICES set to empty?)")
++    dev = torch.device("cuda")
++    env_report(dev)
++    g = torch.Generator().manual_seed(0)
++    B, H, T = a.batch, 4, a.tokens
++    scores = torch.randn(B, H, T, T, generator=g) * 3
++    pad = torch.rand(B, T, generator=g) < 0.3
++    pad[:, 0] = False                                      # CLS is never padded
++    pad[0, T // 2:] = True                                 # one window with a long gap
++    scores = scores.masked_fill(pad[:, None, None, :], float("-inf"))
++    ref = torch.softmax(scores.double(), -1).float()
++    s_gpu = scores.to(dev)
++    which = set(a.only.split(","))
++    print(f"\nscores [{B},{H},{T},{T}] fp32, {int(pad.sum())} padded keys, {a.repeats} repeats each")
++
++    if "fused" in which:
++        run("fused", lambda: torch.softmax(s_gpu, -1), ref, a.repeats, a.tol)
++    if "sentinel" in which:
++        buf = torch.empty_like(s_gpu)
++
++        def sentinel():
++            buf.fill_(7.0)
++            torch.ops.aten._softmax.out(s_gpu, -1, False, out=buf)
++            if (buf == 7.0).any():
++                print("   sentinel: kernel left elements unwritten (launch-config / warp-size bug)")
++            return buf
++        run("sentinel", sentinel, ref, a.repeats, a.tol)
++    if "decomposed" in which:
++        run("decomposed", lambda: decomposed_softmax(s_gpu, -1), ref, a.repeats, a.tol)
++    if "layer" in which:
++        torch.manual_seed(0)
++        lyr_cpu = EncoderLayer(96, 4, 192, 0.0, activation="gelu", batch_first=True, norm_first=True)
++        x = torch.randn(B, T, 96, generator=g)
++        kpm = pad
++        # CPU reference through the same explicit path (stock path on CPU is numerically equal)
++        import romanlens.models.transformer as tm
++        orig = tm._on_rocm
++        tm._on_rocm = lambda t: True
++        xr = x.clone().requires_grad_()
++        y = lyr_cpu(xr, src_key_padding_mask=kpm)
++        y.square().mean().backward()
++        tm._on_rocm = orig
++        ref_l = torch.cat([y.detach().flatten(), xr.grad.flatten()])
++        lyr = EncoderLayer(96, 4, 192, 0.0, activation="gelu", batch_first=True, norm_first=True).to(dev)
++        lyr.load_state_dict(lyr_cpu.state_dict())
++        xg, kg = x.to(dev), kpm.to(dev)
++
++        def layer():
++            xi = xg.clone().requires_grad_()
++            yo = lyr(xi, src_key_padding_mask=kg)
++            yo.square().mean().backward()
++            return torch.cat([yo.detach().flatten(), xi.grad.flatten()])
++        run("layer", layer, ref_l, a.repeats, max(a.tol, 1e-3))
++
++
++if __name__ == "__main__":
++    main()
+diff --git a/src/romanlens/models/transformer.py b/src/romanlens/models/transformer.py
+index 6eb23c0..dc76fb8 100644
+--- a/src/romanlens/models/transformer.py
++++ b/src/romanlens/models/transformer.py
+@@ -29,6 +29,78 @@ import torch.nn.functional as F
+ from ..features import N_CHANNELS, window_features
+ 
+ 
++def _on_rocm(t: torch.Tensor) -> bool:
++    return t.is_cuda and torch.version.hip is not None
++
++
++def decomposed_softmax(scores: torch.Tensor, dim: int = -1) -> torch.Tensor:
++    """Softmax built from max / exp / sum / div instead of the fused softmax kernel.
++
++    On the community gfx1010 (RX 5700 XT) ROCm build, the fused softmax kernel that attention
++    uses (rows of ~265 keys) intermittently returns NaN, while elementwise ops and reductions
++    test clean. This path only uses the latter, forward and backward. Subtracting a detached
++    row max is exact (softmax is shift-invariant). Fully masked rows give 0, like
++    torch's _safe_softmax, instead of NaN.
++    """
++    m = scores.amax(dim, keepdim=True).detach()
++    m = torch.where(torch.isfinite(m), m, torch.zeros_like(m))
++    e = torch.exp(scores - m)
++    return e / e.sum(dim, keepdim=True).clamp_min(torch.finfo(e.dtype).tiny)
++
++
++def _as_additive_mask(mask: torch.Tensor | None, dtype: torch.dtype) -> torch.Tensor | None:
++    if mask is None:
++        return None
++    if mask.dtype == torch.bool:   # True = do not attend
++        return torch.zeros(mask.shape, dtype=dtype, device=mask.device).masked_fill(mask, float("-inf"))
++    return mask.to(dtype)
++
++
++class EncoderLayer(nn.TransformerEncoderLayer):
++    """nn.TransformerEncoderLayer with the same parameters (checkpoints load unchanged).
++
++    On a ROCm GPU, self-attention is computed explicitly with ``decomposed_softmax`` and the
++    eval-time fast path (``_transformer_encoder_layer_fwd``, which uses the same fused masked
++    softmax) is skipped. Elsewhere (CPU, CUDA) it is the stock layer.
++    """
++
++    def forward(self, src, src_mask=None, src_key_padding_mask=None, is_causal=False):
++        if not _on_rocm(src):
++            return super().forward(src, src_mask=src_mask, src_key_padding_mask=src_key_padding_mask,
++                                   is_causal=is_causal)
++        x = src
++        if self.norm_first:
++            x = x + self._explicit_sa_block(self.norm1(x), src_mask, src_key_padding_mask)
++            x = x + self._ff_block(self.norm2(x))
++        else:
++            x = self.norm1(x + self._explicit_sa_block(x, src_mask, src_key_padding_mask))
++            x = self.norm2(x + self._ff_block(x))
++        return x
++
++    def _explicit_sa_block(self, x, attn_mask, key_padding_mask):
++        mha = self.self_attn
++        if not mha.batch_first:
++            x = x.transpose(0, 1)
++        B, T, D = x.shape
++        H = mha.num_heads
++        q, k, v = (F.linear(x, mha.in_proj_weight, mha.in_proj_bias)
++                   .view(B, T, 3, H, D // H).permute(2, 0, 3, 1, 4))          # each [B, H, T, hd]
++        scores = (q @ k.transpose(-2, -1)) * (D // H) ** -0.5               # [B, H, T, T]
++        am = _as_additive_mask(attn_mask, scores.dtype)
++        if am is not None:
++            scores = scores + am
++        kpm = _as_additive_mask(key_padding_mask, scores.dtype)
++        if kpm is not None:
++            scores = scores + kpm[:, None, None, :]
++        p = decomposed_softmax(scores, -1)
++        if self.training and mha.dropout > 0:
++            p = F.dropout(p, mha.dropout)
++        out = mha.out_proj((p @ v).transpose(1, 2).reshape(B, T, D))
++        if not mha.batch_first:
++            out = out.transpose(0, 1)
++        return self.dropout1(out)
++
++
+ def sinusoidal_time_features(t_days: torch.Tensor, n_freq: int = 16,
+                              p_min: float = 0.05, p_max: float = 400.0) -> torch.Tensor:
+     periods = torch.logspace(math.log10(p_min), math.log10(p_max), n_freq, dtype=torch.float32)
+@@ -61,7 +133,7 @@ class LightCurveTransformer(nn.Module):
+         # No dropout inside the encoder: on CPU the Bernoulli masks over the attention
+         # matrices cost as much as the rest of the step. Regularisation comes from
+         # weight decay, fresh noise per example and dropout in the heads.
+-        layer = nn.TransformerEncoderLayer(d_model, n_heads, d_ff, 0.0, activation="gelu",
++        layer = EncoderLayer(d_model, n_heads, d_ff, 0.0, activation="gelu",
+                                            batch_first=True, norm_first=True)
+         self.encoder = nn.TransformerEncoder(layer, n_layers, enable_nested_tensor=False)
+         self.norm = nn.LayerNorm(d_model)
+diff --git a/src/romanlens/train.py b/src/romanlens/train.py
+index f42f15c..b348b82 100644
+--- a/src/romanlens/train.py
++++ b/src/romanlens/train.py
+@@ -115,6 +115,7 @@ def train_detector(cfg) -> dict:
+     for epoch in range(1, epochs + 1):
+         model.train()
+         run = run_c = run_a = 0.0
++        skipped = 0
+         t_ep = time.time()
+         for step, batch in enumerate(train_loader, 1):
+             b = _batch_to(batch, device)
+@@ -122,7 +123,18 @@ def train_detector(cfg) -> dict:
+             loss, lc, la = _losses(out, b, class_w, aux_w)
+             opt.zero_grad(set_to_none=True)
+             loss.backward()
+-            torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
++            gnorm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
++            if not (torch.isfinite(loss) and torch.isfinite(gnorm)):
++                # A transient GPU fault (or a real blow-up) must not reach the weights. Skip the
++                # update; a few skips are tolerable, a steady stream means real divergence.
++                skipped += 1
++                log.warning("epoch %d step %d: non-finite loss/grad, update skipped (%d this epoch)",
++                            epoch, step, skipped)
++                if skipped > max(5, len(train_loader) // 100):
++                    raise RuntimeError(f"{skipped} non-finite steps in epoch {epoch}; training diverged "
++                                       "or the GPU is still producing bad results")
++                sched.step()
++                continue
+             opt.step()
+             sched.step()
+             run += loss.item(); run_c += lc.item(); run_a += la.item()

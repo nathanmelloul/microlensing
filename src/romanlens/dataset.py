@@ -81,10 +81,26 @@ def _work(seed_split: str, items: list[tuple[int, str]]):
     return out
 
 
+def _refuse_if_frozen(out_dir: Path) -> None:
+    """Finished data sets (sets.py) are read-only: never simulate over one of their splits."""
+    man = Path(out_dir).resolve().parent / "manifest.json"
+    if man.exists() and json.loads(man.read_text()).get("status") == "complete":
+        raise RuntimeError(f"{out_dir} belongs to the finished data set '{man.parent.name}', which is "
+                           "read-only. Make a new set with `romanlens dataset --new`.")
+
+
 def generate_split(cfg, split: str, classes: np.ndarray, out_dir: Path, workers: int,
-                   chunk: int = 32) -> Path:
-    """Simulate ``len(classes)`` examples into ``out_dir`` using a process pool."""
+                   chunk: int = 32, bank_split: str | None = None) -> Path:
+    """Simulate ``len(classes)`` examples into ``out_dir`` using a process pool.
+
+    ``split`` names the seed stream (``example_rng``); ``bank_split`` the background stars drawn
+    from (default: the same name; the posterior simulations use their own seed streams on the
+    train / test stars).
+    """
     from .roman import RomanSurvey
+    bank_split = bank_split or split
+    out_dir = Path(out_dir)
+    _refuse_if_frozen(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     n = len(classes)
     L = RomanSurvey(cfg["roman"], int(cfg["simulation"]["patch"])).n_cells
@@ -110,12 +126,12 @@ def generate_split(cfg, split: str, classes: np.ndarray, out_dir: Path, workers:
         done += len(res)
 
     if workers <= 1:
-        _init_worker(cfg_dict, split)
+        _init_worker(cfg_dict, bank_split)
         for ch in chunks:
             _store(_work(split, ch))
     else:
         with ProcessPoolExecutor(max_workers=workers, initializer=_init_worker,
-                                 initargs=(cfg_dict, split)) as pool:
+                                 initargs=(cfg_dict, bank_split)) as pool:
             futs = [pool.submit(_work, split, ch) for ch in chunks]
             last = time.time()
             for fut in as_completed(futs):
@@ -131,20 +147,42 @@ def generate_split(cfg, split: str, classes: np.ndarray, out_dir: Path, workers:
     meta["seed"] = int(cfg["seed"])
     meta.to_parquet(out_dir / "meta.parquet", index=False)
     with open(out_dir / "info.json", "w") as fh:
-        json.dump({"n": n, "n_cells": L, "split": split, "seconds": time.time() - t0}, fh, indent=1)
+        json.dump({"n": n, "n_cells": L, "split": split, "bank_split": bank_split,
+                   "seconds": time.time() - t0}, fh, indent=1)
     log.info("%s: wrote %d examples to %s in %.0fs", split, n, out_dir, time.time() - t0)
     return out_dir
 
 
-def build_datasets(cfg, splits=("train", "val", "test")) -> None:
+def detector_split(cfg, split: str, out_dir: Path, workers: int) -> Path:
+    """One detector split (train / val / test) with the configured class mix."""
     s = cfg["simulation"]
+    n = int(s[f"n_{split}"])
+    rng = np.random.default_rng([int(cfg["seed"]), SPLIT_IDS[split], 999_999_999])
+    classes = class_schedule(dict(s["class_mix"]), n, rng)
+    return generate_split(cfg, split, classes, out_dir, workers)
+
+
+# (seed stream, background split, size key in ``posterior``) of the posterior simulations
+SBI_SPLITS = (("sbi", "train", "n_sims"), ("sbi_test", "test", "n_test_sims"))
+
+
+def sbi_split(cfg, seed_split: str, bank_split: str, n: int, out_dir: Path, workers: int) -> Path:
+    """Detectable single-lens windows for the posterior, drawn from ``posterior.train_weights``.
+
+    Same class schedule and per-example seeds as ``posterior.simulate_summaries``, so a stored
+    split holds exactly the light curves that function would simulate (stored as float16, like
+    the detector's training data).
+    """
+    rng = np.random.default_rng([int(cfg["seed"]), SPLIT_IDS[seed_split], 999_999_999])
+    classes = class_schedule(dict(cfg["posterior"]["train_weights"]), n, rng)
+    return generate_split(cfg, seed_split, classes, out_dir, workers, chunk=16, bank_split=bank_split)
+
+
+def build_datasets(cfg, splits=("train", "val", "test")) -> None:
     root = cfg.path("datasets")
-    workers = int(s["workers"]) or os.cpu_count() or 1
+    workers = int(cfg["simulation"]["workers"]) or os.cpu_count() or 1
     for split in splits:
-        n = int(s[f"n_{split}"])
-        rng = np.random.default_rng([int(cfg["seed"]), SPLIT_IDS[split], 999_999_999])
-        classes = class_schedule(dict(s["class_mix"]), n, rng)
-        generate_split(cfg, split, classes, root / split, workers)
+        detector_split(cfg, split, root / split, workers)
 
 
 # ---------------------------------------------------------------------------
